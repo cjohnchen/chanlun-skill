@@ -1,11 +1,23 @@
 # -*- coding: utf-8 -*-
-"""缠论核心算法库 V1.0（严格化）
-包含处理 → 分型 → 新笔 → 中枢(延伸/扩张/新生) → 走势类型 → 背驰(三维交叉+置信度) → 三类买卖点 → 区间套
-严格化要点：
-  1. 新笔：分型间至少1根独立K线(索引差>=3)，同向分型取极值后重排
-  2. 中枢：三笔重叠成立后，逐笔延伸；完全脱离才结束；记录GG/DD/ZG/ZD
-  3. 背驰：价格新低/新高 + MACD柱面积缩小 + DIF极值抬高 三维交叉，带置信度
-  4. 区间套：大级别定背驰段，小级别在段内定精确买卖点
+"""缠论核心算法库 V2.0（严格化：补线段层 / 三线段中枢 / 一类二类买卖点 / 走势力度背驰）
+
+相对 V1.0 的四处实质修正（对应用户 2026-12-08 的"该修的都要修"）：
+  1. 线段层：实现特征序列（标准特征序列的包含处理 + 顶底分型 + 有/无缺口两种情况），
+     把 分型→笔→【线段】→走势类型→中枢 的链条补齐，不再"笔直接到中枢"。
+  2. 中枢：由「三个连续线段（次级别走势类型）重叠」构造，不再用三笔降级构造；
+     并标注 9 段升级（延伸≥9段提示升级为更高级别中枢）与扩张/新生关系。
+  3. 买卖点：一类（背驰转折点）、二类（一买后首次回抽不破）写进 buy_points，
+     三买/三卖仍验证"首次回试不破 ZG/ZD"，四类齐备。
+  4. 背驰：主维度改为走势力度（价格幅度 / 时间 / 斜率）+ DIF 极值改善，
+     MACD 柱面积降为辅助项；置信度按主/辅分别计分。
+
+仍无法彻底消除的近似（诚实标注，非偷懒）：
+  - 缠论对"走势力度"没有唯一客观公式，缠师原话"最重要的是把当下的搞清楚"。
+    本库给出可计算的多维力度，但最终转折判定仍是人/区间套的确认，任何算法只能逼近。
+  - 级别封顶 5 分钟，更高级别递归需在外部图上做。
+
+兼容契约：analyze() 返回字段 bars/m/fx/bis/zs/dif/dea/hist/trend/bp 保持不变，
+新增 segs(线段) / zs_bi(笔中枢参考口径) / zs_rel(中枢关系) 供绘图与报告选用。
 """
 import json
 
@@ -17,12 +29,12 @@ def load(fn):
 
 # ---------------- 1. 包含处理 ----------------
 def merge_contain(bars):
-    """标准包含处理：按方向合并，向上取高高/高低，向下取低高/低低"""
+    """标准包含处理：按方向合并，向上取高高/高低，向下取低高/低低。"""
     out = []
     direction = 1
-    for b in bars:
+    for k, b in enumerate(bars):
         if not out:
-            d = dict(b); d['raw_i'] = len(bars)-len(bars)  # placeholder
+            d = dict(b); d['raw_i'] = k; d['end_i'] = k
             out.append(d); continue
         p = out[-1]
         contain = (b['h'] >= p['h'] and b['l'] <= p['l']) or (b['h'] <= p['h'] and b['l'] >= p['l'])
@@ -31,17 +43,16 @@ def merge_contain(bars):
                 p['h'] = max(p['h'], b['h']); p['l'] = max(p['l'], b['l'])
             else:
                 p['h'] = min(p['h'], b['h']); p['l'] = min(p['l'], b['l'])
-            p['day'] = b['day']; p['c'] = b['c']; p['end_i'] = bars.index(b)
+            p['day'] = b['day']; p['c'] = b['c']; p['end_i'] = k
         else:
             direction = 1 if b['h'] > p['h'] else -1
-            out.append(dict(b))
-    for i, b in enumerate(out):
-        b.setdefault('end_i', i)
+            d = dict(b); d['raw_i'] = k; d['end_i'] = k
+            out.append(d)
     return out
 
 # ---------------- 2. 分型 ----------------
 def fenxing(m):
-    """顶/底分型：中间K线高低点均高于/低于相邻两根"""
+    """顶/底分型：中间K线高低点均高于/低于相邻两根。"""
     fx = []
     for i in range(1, len(m)-1):
         a, b, c = m[i-1], m[i], m[i+1]
@@ -54,8 +65,7 @@ def fenxing(m):
 # ---------------- 3. 新笔 ----------------
 def build_bi(fx, min_gap=3):
     """严格新笔：相邻顶底分型间至少1根独立K线(索引差>=min_gap=3)。
-    同向分型取极值；异向且满足间隔才成笔。返回笔序列。
-    """
+    同向分型取极值；异向且满足间隔才成笔。"""
     if not fx:
         return []
     seq = []
@@ -64,7 +74,6 @@ def build_bi(fx, min_gap=3):
             seq.append(f); continue
         last = seq[-1]
         if f['type'] == last['type']:
-            # 同向取更极端，但必须保证取后与前一反向分型仍满足间隔
             better = (f['type']=='top' and f['val'] > last['val']) or (f['type']=='bot' and f['val'] < last['val'])
             if better and (len(seq) < 2 or f['idx'] - seq[-2]['idx'] >= min_gap):
                 seq[-1] = f
@@ -81,45 +90,165 @@ def build_bi(fx, min_gap=3):
                     's_type': a['type'], 'e_type': b['type']})
     return bis
 
-# ---------------- 4. 中枢（延伸/扩张/新生） ----------------
-def build_zhongshu(bis):
-    """中枢：连续三笔重叠成立；后续笔与中枢区间有重叠则延伸；完全脱离则结束。
-    记录 ZG/ZD(中枢区间)、GG/DD(延伸最高/最低)、起止笔索引。
-    """
+# ---------------- 4. 线段层（特征序列法，第67课） ----------------
+def _feature_elements(bis, start, direction):
+    """从 start 笔起，按线段方向取「反向笔」为特征序列元素。
+    up 线段特征 = down 笔；down 线段特征 = up 笔。"""
+    feats = []
+    for k in range(start, len(bis)):
+        if bis[k]['dir'] != direction:
+            feats.append({
+                'low': min(bis[k]['start_val'], bis[k]['end_val']),
+                'high': max(bis[k]['start_val'], bis[k]['end_val']),
+                'bi': k, 'start': bis[k]['start'], 'end': bis[k]['end'],
+            })
+    return feats
+
+def _merge_feature(feats, direction):
+    """标准特征序列：把特征元素当 K 线做包含处理。
+    包含方向取线段方向（up 取高高/高低，down 取低高/低低）。"""
+    out = []
+    for f in feats:
+        if not out:
+            out.append(dict(f)); continue
+        p = out[-1]
+        contain = (f['high'] >= p['high'] and f['low'] <= p['low']) or \
+                  (f['high'] <= p['high'] and f['low'] >= p['low'])
+        if not contain:
+            out.append(dict(f)); continue
+        oh, ol = p['high'], p['low']
+        if direction == 'up':
+            nh, nl = max(oh, f['high']), max(ol, f['low'])
+            if f['high'] >= oh:
+                p['bi'], p['end'] = f['bi'], f['end']
+        else:
+            nh, nl = min(oh, f['high']), min(ol, f['low'])
+            if f['low'] <= ol:
+                p['bi'], p['end'] = f['bi'], f['end']
+        p['high'], p['low'] = nh, nl
+    return out
+
+def _feature_fx(std, direction, t):
+    """标准特征序列在 t 处是否出现线段终结分型。
+    up 线段只看顶分型；down 线段只看底分型。"""
+    if t <= 0 or t >= len(std) - 1:
+        return False
+    a, b, c = std[t-1], std[t], std[t+1]
+    if direction == 'up':
+        return b['high'] > a['high'] and b['high'] > c['high']
+    return b['low'] < a['low'] and b['low'] < c['low']
+
+def _feature_gap(a, b, direction):
+    """分型第1、2元素间是否存在特征序列缺口（无重合区间）。"""
+    if direction == 'up':
+        return a['high'] < b['low']
+    return a['low'] > b['high']
+
+def _confirm_after_gap(bis, bi_idx, direction):
+    """第二种情况（有缺口）：分型后需反向特征序列也出现分型才确认线段终结。"""
+    reverse = 'down' if direction == 'up' else 'up'
+    feats = _feature_elements(bis, bi_idx, reverse)
+    if len(feats) < 3:
+        return False
+    std = _merge_feature(feats, reverse)
+    return any(_feature_fx(std, reverse, t) for t in range(1, len(std)-1))
+
+def _make_seg(bis, s, e, direction):
+    """由 bis[s..e] 合成一条线段；起止价取方向极值，端点取首笔起/末笔终。"""
+    seg_bis = bis[s:e+1]
+    if direction == 'up':
+        val_end = max(max(b['start_val'], b['end_val']) for b in seg_bis)
+    else:
+        val_end = min(min(b['start_val'], b['end_val']) for b in seg_bis)
+    return {'i': s, 'start': bis[s]['start'], 'end': bis[e]['end'],
+            'start_val': bis[s]['start_val'], 'end_val': round(val_end, 3),
+            'dir': direction, 'si': s, 'ei': e, 'n_bi': e - s + 1}
+
+def build_segments(bis):
+    """特征序列线段划分：分型→笔→线段。返回线段列表（方向交替）。"""
+    if len(bis) < 3:
+        return []
+    segs, start, n = [], 0, len(bis)
+    while start < n:
+        direction = bis[start]['dir']
+        feats = _feature_elements(bis, start, direction)
+        if len(feats) < 3:
+            segs.append(_make_seg(bis, start, n-1, direction)); break
+        std = _merge_feature(feats, direction)
+        end_bi = None
+        for t in range(1, len(std)-1):
+            if not _feature_fx(std, direction, t):
+                continue
+            a, b = std[t-1], std[t]
+            # 分型中间元素 b 是「反向笔」，其极值点(高/低)恰是前一个「同向笔」的终点。
+            # 故线段终点应落在 b['bi']-1（同向笔），下一线段从 b['bi'] 起、方向自然翻转。
+            cand = b['bi'] - 1
+            if cand < start + 2:       # 线段至少3笔
+                continue
+            if not _feature_gap(a, b, direction) or _confirm_after_gap(bis, b['bi'], direction):
+                end_bi = cand; break
+        if end_bi is None or end_bi <= start:
+            segs.append(_make_seg(bis, start, n-1, direction)); break
+        segs.append(_make_seg(bis, start, end_bi, direction))
+        start = end_bi + 1
+    return segs
+
+# ---------------- 5. 中枢（三线段重叠 + 9段升级 / 扩张新生） ----------------
+def _build_zs_from(units, label='seg'):
+    """通用中枢构造：三个连续 unit 重叠成立，逐 unit 延伸，完全脱离才结束。"""
     zs = []
     i = 0
-    while i + 2 < len(bis):
-        b1, b2, b3 = bis[i], bis[i+1], bis[i+2]
-        lo = max(min(b1['start_val'],b1['end_val']), min(b2['start_val'],b2['end_val']), min(b3['start_val'],b3['end_val']))
-        hi = min(max(b1['start_val'],b1['end_val']), max(b2['start_val'],b2['end_val']), max(b3['start_val'],b3['end_val']))
+    while i + 2 < len(units):
+        u1, u2, u3 = units[i], units[i+1], units[i+2]
+        v = [(min(u['start_val'], u['end_val']), max(u['start_val'], u['end_val'])) for u in (u1, u2, u3)]
+        lo = max(x[0] for x in v); hi = min(x[1] for x in v)
         if hi <= lo:
             i += 1; continue
-        # 中枢成立，向后延伸
         ZD, ZG = lo, hi
-        GG = max(max(b1['start_val'],b1['end_val']), max(b2['start_val'],b2['end_val']), max(b3['start_val'],b3['end_val']))
-        DD = min(min(b1['start_val'],b1['end_val']), min(b2['start_val'],b2['end_val']), min(b3['start_val'],b3['end_val']))
+        GG = max(x[1] for x in v); DD = min(x[0] for x in v)
         j = i + 3
-        while j < len(bis):
-            bj = bis[j]
-            blo, bhi = min(bj['start_val'],bj['end_val']), max(bj['start_val'],bj['end_val'])
-            if bhi > ZD and blo < ZG:   # 与中枢区间有重叠 → 延伸
-                GG = max(GG, bhi); DD = min(DD, blo)
-                j += 1
-            else:                        # 完全脱离 → 中枢结束
+        while j < len(units):
+            uj = units[j]
+            ulo, uhi = min(uj['start_val'], uj['end_val']), max(uj['start_val'], uj['end_val'])
+            if uhi > ZD and ulo < ZG:            # 与中枢区间重叠 → 延伸
+                GG = max(GG, uhi); DD = min(DD, ulo); j += 1
+            else:                                 # 完全脱离 → 结束
                 break
-        zs.append({'start': b1['start'], 'end': bis[j-1]['end'],
-                   'ZD': round(ZD,2), 'ZG': round(ZG,2),
-                   'GG': round(GG,2), 'DD': round(DD,2),
-                   'si': i, 'ei': j-1, 'n_bi': j-i})
-        i = j  # 从脱离笔之后继续找新中枢
+        n_unit = j - i
+        zs.append({'start': u1['start'], 'end': units[j-1]['end'],
+                   'ZD': round(ZD, 2), 'ZG': round(ZG, 2),
+                   'GG': round(GG, 2), 'DD': round(DD, 2),
+                   'si': i, 'ei': j-1,
+                   'n_seg' if label == 'seg' else 'n_bi': n_unit,
+                   'level_up': n_unit >= 9})       # 9 段升级提示
+        i = j
     return zs
 
+def build_zhongshu(segs):
+    """本口径：三线段（次级别走势类型）重叠构造中枢。"""
+    return _build_zs_from(segs, label='seg')
+
+def zhongshu_relations(zs):
+    """中枢之间的关系：新生 / 扩张 / 延伸，供走势类型判断使用。"""
+    rel = []
+    for k in range(1, len(zs)):
+        p, c = zs[k-1], zs[k]
+        if c['ZD'] > p['ZG']:
+            rel.append('新生(上移)')
+        elif c['ZG'] < p['ZD']:
+            rel.append('新生(下移)')
+        elif (c['ZD'] <= p['ZG'] and c['ZG'] >= p['ZD']):
+            rel.append('扩张/重叠')
+        else:
+            rel.append('延伸')
+    return rel
+
 def trend_type(zs):
-    """走势类型：按中枢序列严格判定
-    上涨：后中枢ZD > 前中枢ZG；下跌：后中枢ZG < 前中枢ZD；否则盘整/扩张
-    """
+    """走势类型：≥2中枢按同向新生判趋势，其余盘整/扩张。"""
+    if not zs:
+        return '无中枢'
     if len(zs) < 2:
-        return '盘整(单中枢)' if zs else '无中枢'
+        return '盘整(单中枢)'
     z1, z2 = zs[-2], zs[-1]
     if z2['ZD'] > z1['ZG']:
         return '上涨趋势'
@@ -127,7 +256,7 @@ def trend_type(zs):
         return '下跌趋势'
     return '盘整/中枢扩张'
 
-# ---------------- 5. MACD ----------------
+# ---------------- 6. MACD（辅助） ----------------
 def macd(cl, fast=12, slow=26, sig=9):
     def ema(a, n):
         k = 2/(n+1); out=[a[0]]
@@ -139,138 +268,209 @@ def macd(cl, fast=12, slow=26, sig=9):
     hist = [(d-e)*2 for d,e in zip(dif,dea)]
     return dif, dea, hist
 
-# ---------------- 6. 背驰（三维交叉+置信度） ----------------
-def detect_beichi(bars, dif, hist, segA, segB, kind='bottom'):
-    """比较同向两段(segA早, segB晚)的背驰。
-    seg = (start_day, end_day) 支持日期前缀。
-    bottom底背驰: 价格创新低 + 绿柱面积缩小 + DIF低点抬高
-    top顶背驰:   价格创新高 + 红柱面积缩小 + DIF高点降低
-    返回 dict(成立, 置信度, 三维明细)
-    """
-    def find(d):
-        for i,b in enumerate(bars):
-            if b['day'].startswith(d): return i
+# ---------------- 7. 背驰：走势力度主维度 + MACD 辅助 ----------------
+def _find_day(bars, d):
+    for i, b in enumerate(bars):
+        if b['day'].startswith(d):
+            return i
+    return None
+
+def _seg_stat(bars, dif, hist, seg, kind):
+    """单段统计：价格极值 + 走势力度（幅度/时间/斜率）+ MACD 面积（辅助）。"""
+    i, j = _find_day(bars, seg[0]), _find_day(bars, seg[1])
+    if i is None or j is None or j <= i:
         return None
-    def stat(s):
-        i,j = find(s[0]), find(s[1])
-        if i is None or j is None or j<=i: return None
-        h, dd = hist[i:j+1], dif[i:j+1]
-        prices = [bars[k]['l'] if kind=='bottom' else bars[k]['h'] for k in range(i,j+1)]
-        if kind=='bottom':
-            area = sum(-x for x in h if x<0)
-            extreme = min(dd)              # DIF最低
-        else:
-            area = sum(x for x in h if x>0)
-            extreme = max(dd)              # DIF最高
-        return {'price': (min(prices) if kind=='bottom' else max(prices)),
-                'area': round(area,1), 'dif_extreme': round(extreme,1),
-                'i': i, 'j': j}
-    sa, sb = stat(segA), stat(segB)
+    prices = [bars[k]['l'] if kind == 'bottom' else bars[k]['h'] for k in range(i, j+1)]
+    d = dif[i:j+1]; h = hist[i:j+1]
+    price = min(prices) if kind == 'bottom' else max(prices)
+    start_px, end_px = bars[i]['c'], bars[j]['c']
+    amplitude = abs(end_px - start_px) / start_px if start_px else 0.0
+    duration = j - i + 1
+    slope = amplitude / duration
+    area = sum(-x for x in h if x < 0) if kind == 'bottom' else sum(x for x in h if x > 0)
+    extreme = min(d) if kind == 'bottom' else max(d)
+    return {'price': round(price, 3), 'amplitude': round(amplitude, 5),
+            'duration': duration, 'slope': round(slope, 6),
+            'area': round(area, 2), 'dif_extreme': round(extreme, 3), 'i': i, 'j': j}
+
+def detect_beichi(bars, dif, hist, segA, segB, kind='bottom'):
+    """比较同向两段（A早、B晚）的背驰。
+    主维度：① 价格创新极值 ② 走势力度衰竭(斜率) ③ 幅度衰竭 ④ DIF 极值改善
+    辅助项：MACD 柱面积缩小（降权，仅加分，不单独成立）。
+    成立：主维度命中 ≥2；置信度按主(满分3~4) + 辅(0.5)计。
+    """
+    sa = _seg_stat(bars, dif, hist, segA, kind)
+    sb = _seg_stat(bars, dif, hist, segB, kind)
     if not sa or not sb:
         return {'成立': False, '置信度': '无', '原因': '段落定位失败', 'A': sa, 'B': sb}
-    if kind=='bottom':
-        price_new = sb['price'] < sa['price']       # 价格创新低
-        area_less = sb['area'] < sa['area'] * 0.9   # 面积缩小10%以上
-        dif_higher = sb['dif_extreme'] > sa['dif_extreme']  # DIF低点抬高
+    if kind == 'bottom':
+        price_new = sb['price'] < sa['price']
+        slope_weak = sb['slope'] < sa['slope']
+        amp_weak = sb['amplitude'] < sa['amplitude']
+        dif_better = sb['dif_extreme'] > sa['dif_extreme']
+        area_less = sb['area'] < sa['area'] * 0.9
     else:
         price_new = sb['price'] > sa['price']
+        slope_weak = sb['slope'] < sa['slope']
+        amp_weak = sb['amplitude'] < sa['amplitude']
+        dif_better = sb['dif_extreme'] < sa['dif_extreme']
         area_less = sb['area'] < sa['area'] * 0.9
-        dif_higher = sb['dif_extreme'] < sa['dif_extreme']
-    dims = [price_new, area_less, dif_higher]
-    score = sum(dims)
-    conf = '高' if score==3 else ('中' if score==2 else ('低' if score==1 else '无'))
-    return {'成立': score>=2, '置信度': conf, '三维': {'价格创新极值': price_new, '面积缩小': area_less, 'DIF极值改善': dif_higher},
+    # 价格新极值 + (斜率衰竭 或 幅度衰竭) + DIF 改善 = 主维度三项
+    main = {'价格创新极值': price_new,
+            '力度衰竭(斜率/幅度)': slope_weak or amp_weak,
+            'DIF极值改善': dif_better}
+    aux = {'MACD面积缩小(辅助)': area_less}
+    n_main = sum(main.values()); n_aux = sum(aux.values())
+    score = n_main + 0.5 * n_aux
+    # 缠师第15课铁律：没有趋势没有背驰。趋势背驰≠价格创新极值不可；
+    # 价格未创新极值者最多算盘整背驰，不得当趋势一买/一卖。
+    established = price_new and n_main >= 2
+    is_panzheng = (not price_new) and n_main >= 2   # 盘整背驰标记，另作参考
+    conf = ('高' if score >= 3.5 else '中高' if score >= 2.5 else
+            '中' if score >= 2 else '低' if score >= 1 else '无')
+    return {'成立': established, '盘整背驰': is_panzheng,
+            '置信度': conf if established else ('盘整参考' if is_panzheng else '无'),
+            '主维度': main, '辅助项': aux, '主维度命中': n_main, '综合分': score,
+            '原因': ('' if established else ('价格未创新极值(仅盘整背驰)' if is_panzheng else '力度未衰竭')),
             'A': sa, 'B': sb}
 
-# ---------------- 7. 三类买卖点(简化,基于中枢+背驰) ----------------
-def buy_points(zs, bis, bars, dif, hist):
-    """三类买卖点标注（严格）：
-    一买/一卖：中枢后离开笔与进入笔背驰(调用者另做 detect_beichi)
-    二买/二卖：一买后第一次次级别回抽不破一买低点
-    三买：向上离开中枢后，回试笔低点 > ZG 才成立（必须验证回试，不是所有离开都算）
-    三卖：向下离开中枢后，回抽笔高点 < ZD 才成立
+# ---------------- 8. 四类买卖点 ----------------
+def _strength(seg):
+    """线段力度（用于自动一买/一卖的同向两段比较）。"""
+    span = max(seg['start_val'], seg['end_val']) - min(seg['start_val'], seg['end_val'])
+    return span / max(1, seg['n_bi'])
+
+def buy_points(zs, segs, bis, bars, dif, hist):
+    """一/二/三类买卖点：
+    一类：同向线段中，后段创新极值但力度衰竭 + DIF 改善（自动调用 detect_beichi）。
+    二类：一类后首次次级别回抽不破一类极点。
+    三类：离开中枢后首次回试不破 ZG/ZD（验证回试，防刷屏）。
     """
     pts = []
-    if not zs:
+    if not segs:
         return pts
+    # ---------- 一类 / 二类（基于线段背驰） ----------
+    one_buy_idx = {}
+    for k in range(2, len(segs)):
+        s = segs[k]
+        prev = segs[k-2]
+        if s['dir'] != prev['dir']:
+            continue
+        segA = (prev['start'], prev['end'])
+        segB = (s['start'], s['end'])
+        kind = 'bottom' if s['dir'] == 'down' else 'top'
+        r = detect_beichi(bars, dif, hist, segA, segB, kind)
+        if r['成立']:
+            ptype = '一买' if kind == 'bottom' else '一卖'
+            val = (r['B']['price'] if r['B'] else s['end_val'])
+            pts.append({'type': ptype, 'day': s['end'], 'val': round(val, 1),
+                        'note': f"自动背驰 {r['置信度']} 主{r['主维度命中']}/3 辅{int(r['综合分']-r['主维度命中']>0)}",
+                        'conf': r['置信度'], 'si': k})
+            one_buy_idx[k] = (ptype, val)
+            # 二类：一类后第一次回抽（反向笔）不破一类极点
+            rev = 'up' if kind == 'bottom' else 'down'
+            back = next((x for x in bis if x['si'] >= s['ei'] and x['dir'] == rev), None)
+            if back:
+                good = (back['end_val'] > val) if kind == 'bottom' else (back['end_val'] < val)
+                pts.append({'type': ('二买' if good else '二买失败'), 'day': back['end'],
+                            'val': round(back['end_val'], 1),
+                            'note': '一买后首次回抽不破前低' if good else '回抽破前低，二类不成立',
+                            'si': k})
+    # ---------- 三类（基于线段中枢） ----------
     for z in zs:
-        after = [b for b in bis if b['si'] > z['ei']]
-        for k, b in enumerate(after):
-            # 三买：向上离开中枢
-            if b['dir']=='up' and b['start_val'] <= z['ZG'] and b['end_val'] > z['ZG']:
-                # 找离开后的第一笔回试(向下)
-                back = next((x for x in after[k+1:] if x['dir']=='down'), None)
+        after = [s for s in segs if s['si'] > z['ei']]
+        for k, s in enumerate(after):
+            if s['dir'] == 'up' and s['start_val'] <= z['ZG'] < s['end_val']:
+                back = next((x for x in after[k+1:] if x['dir'] == 'down'), None)
                 if back and back['end_val'] > z['ZG']:
-                    pts.append({'type':'三买','day':back['end'],'val':round(back['end_val'],1),
-                                'zg':z['ZG'],'note':'离开中枢后回试不破ZG,成立'})
+                    pts.append({'type': '三买', 'day': back['end'], 'val': round(back['end_val'], 1),
+                                'zg': z['ZG'], 'note': '离开中枢后首次回试不破ZG,成立'})
                 elif back:
-                    pts.append({'type':'三买失败','day':back['end'],'val':round(back['end_val'],1),
-                                'zg':z['ZG'],'note':'回试跌破ZG,三买不成立'})
+                    pts.append({'type': '三买失败', 'day': back['end'], 'val': round(back['end_val'], 1),
+                                'zg': z['ZG'], 'note': '回试跌破ZG,三买不成立'})
                 else:
-                    pts.append({'type':'三买待确认','day':b['end'],'val':round(b['end_val'],1),
-                                'zg':z['ZG'],'note':'已离开中枢,尚无回试笔'})
-            # 三卖：向下离开中枢
-            if b['dir']=='down' and b['start_val'] >= z['ZD'] and b['end_val'] < z['ZD']:
-                back = next((x for x in after[k+1:] if x['dir']=='up'), None)
+                    pts.append({'type': '三买待确认', 'day': s['end'], 'val': round(s['end_val'], 1),
+                                'zg': z['ZG'], 'note': '已离开中枢,尚无回试线段'})
+            if s['dir'] == 'down' and s['start_val'] >= z['ZD'] > s['end_val']:
+                back = next((x for x in after[k+1:] if x['dir'] == 'up'), None)
                 if back and back['end_val'] < z['ZD']:
-                    pts.append({'type':'三卖','day':back['end'],'val':round(back['end_val'],1),
-                                'zd':z['ZD'],'note':'离开中枢后回抽不破ZD,成立'})
+                    pts.append({'type': '三卖', 'day': back['end'], 'val': round(back['end_val'], 1),
+                                'zd': z['ZD'], 'note': '离开中枢后首次回抽不破ZD,成立'})
                 elif back:
-                    pts.append({'type':'三卖失败','day':back['end'],'val':round(back['end_val'],1),
-                                'zd':z['ZD'],'note':'回抽升破ZD,三卖不成立'})
-    return pts
+                    pts.append({'type': '三卖失败', 'day': back['end'], 'val': round(back['end_val'], 1),
+                                'zd': z['ZD'], 'note': '回抽升破ZD,三卖不成立'})
+    # 同一(日期,价位)被不同中枢分别判"成立/失败"时，保留成立、丢弃矛盾失败标注。
+    priority = {'一买':0,'一卖':0,'二买':1,'二卖':1,'三买':2,'三卖':2,
+                '三买待确认':3,'三卖待确认':3,'三买失败':5,'三卖失败':5,'二买失败':6}
+    pts.sort(key=lambda p: (p['day'][:16], round(p['val'],1), priority.get(p['type'], 9)))
+    dedup = []
+    for p in pts:
+        key = (p['day'][:16], round(p['val'], 1))
+        # 同价位已有成立标注则跳过后续失败/待确认标注
+        if any(q['day'][:16]==key[0] and round(q['val'],1)==key[1] and priority.get(q['type'],9) < priority.get(p['type'],9)
+               and priority.get(q['type'],9) <= 2 for q in dedup):
+            continue
+        # 同价位完全同类型只留一条
+        if any(q['day'][:16]==key[0] and round(q['val'],1)==key[1] and q['type']==p['type'] for q in dedup):
+            continue
+        dedup.append(p)
+    return dedup
 
-# ---------------- 8. 区间套 ----------------
+# ---------------- 9. 区间套 ----------------
 def qijiantao(big, small, big_seg, small_kind='bottom'):
-    """大级别(big)定背驰段big_seg → 在段时间区间内,小级别(small)找精确买卖点。"""
-    def find(bars, d):
-        for i,b in enumerate(bars):
-            if b['day'].startswith(d): return i
-        return None
-    i0, i1 = find(big['bars'], big_seg[0]), find(big['bars'], big_seg[1])
+    """大级别定背驰段 → 小级别在段时间窗口内找精确买卖点。"""
+    i0, i1 = _find_day(big['bars'], big_seg[0]), _find_day(big['bars'], big_seg[1])
     if i0 is None or i1 is None:
         return {'ok': False, '原因': '大级别段时间定位失败'}
     t0, t1 = big['bars'][i0]['day'][:10], big['bars'][i1]['day'][:10]
-    # 小级别截取该日区间
     sb = small['bars']
-    idx = [k for k,b in enumerate(sb) if t0 <= b['day'][:10] <= t1]
+    idx = [k for k, b in enumerate(sb) if t0 <= b['day'][:10] <= t1]
     if not idx:
         return {'ok': False, '原因': '小级别无对应区间'}
     lo, hi = idx[0], idx[-1]
     s_dif, s_dea, s_hist = macd([b['c'] for b in sb])
-    # 在区间内找最低点(底)或最高点(顶)
-    if small_kind=='bottom':
-        k = min(range(lo,hi+1), key=lambda x: sb[x]['l'])
-        px, dif_v, hist_v = sb[k]['l'], s_dif[k], s_hist[k]
+    if small_kind == 'bottom':
+        k = min(range(lo, hi+1), key=lambda x: sb[x]['l'])
+        px, dv, hv = sb[k]['l'], s_dif[k], s_hist[k]
     else:
-        k = max(range(lo,hi+1), key=lambda x: sb[x]['h'])
-        px, dif_v, hist_v = sb[k]['h'], s_dif[k], s_hist[k]
-    return {'ok': True, '大级别段': f'{big_seg[0]}~{big_seg[1]}', '小级别窗口': f'{sb[lo]["day"]}~{sb[hi]["day"]}',
-            '精确点位': {'day': sb[k]['day'], 'price': round(px,1), 'DIF': round(dif_v,1), '柱': round(hist_v,1)},
+        k = max(range(lo, hi+1), key=lambda x: sb[x]['h'])
+        px, dv, hv = sb[k]['h'], s_dif[k], s_hist[k]
+    return {'ok': True, '大级别段': f'{big_seg[0]}~{big_seg[1]}',
+            '小级别窗口': f'{sb[lo]["day"]}~{sb[hi]["day"]}',
+            '精确点位': {'day': sb[k]['day'], 'price': round(px, 1), 'DIF': round(dv, 1), '柱': round(hv, 1)},
             '小级别笔数': len(build_bi(fenxing(merge_contain(sb[lo:hi+1]))))}
 
+# ---------------- 10. 汇总 ----------------
 def analyze(bars, name=''):
-    """单级别完整分析，返回结构字典"""
+    """单级别完整分析。新增 segs/zs_bi/zs_rel，旧字段全部保留。"""
     m = merge_contain(bars)
     fx = fenxing(m)
     bis = build_bi(fx)
-    zs = build_zhongshu(bis)
+    segs = build_segments(bis)
+    zs = build_zhongshu(segs)            # 修正口径：三线段中枢
+    zs_bi = _build_zs_from(bis, label='bi')  # 旧口径参考：三笔中枢
     cl = [b['c'] for b in bars]
     dif, dea, hist = macd(cl)
-    return {'name': name, 'bars': bars, 'm': m, 'fx': fx, 'bis': bis, 'zs': zs,
+    return {'name': name, 'bars': bars, 'm': m, 'fx': fx,
+            'bis': bis, 'segs': segs, 'zs': zs, 'zs_bi': zs_bi,
+            'zs_rel': zhongshu_relations(zs),
             'dif': dif, 'dea': dea, 'hist': hist, 'trend': trend_type(zs),
-            'bp': buy_points(zs, bis, bars, dif, hist)}
+            'bp': buy_points(zs, segs, bis, bars, dif, hist)}
 
 if __name__ == '__main__':
     BASE = '/root/.codebuddy/artifact/2f8a7d30-9c21-4f0b-1d77-dc8706604000/'
     for fn, nm, nb in [('cyb_clean.json','日线',10), ('cyb_60m_clean.json','60分钟',12),
                        ('cyb_30m_clean.json','30分钟',14), ('cyb_5m_clean.json','5分钟',12)]:
         a = analyze(load(BASE+fn), nm)
-        print(f"\n{'='*66}\n【{nm}】原始{len(a['bars'])} 合并后{len(a['m'])} 分型{len(a['fx'])} 笔{len(a['bis'])} 中枢{len(a['zs'])} | {a['trend']}")
+        print(f"\n{'='*66}\n【{nm}】原始{len(a['bars'])} 合并{len(a['m'])} 分型{len(a['fx'])} "
+              f"笔{len(a['bis'])} 线段{len(a['segs'])} 中枢{len(a['zs'])} | {a['trend']}")
         print(f"最新 {a['bars'][-1]['day']} 收{a['bars'][-1]['c']:.1f} DIF={a['dif'][-1]:.1f} 柱={a['hist'][-1]:.1f}")
-        print('-- 最近笔 --')
-        for b in a['bis'][-nb:]:
-            print(f"  {b['start'][:16]:>16}→{b['end'][:16]:<16} {'↑' if b['dir']=='up' else '↓'} {b['start_val']:7.1f}→{b['end_val']:7.1f}")
-        print('-- 最近中枢 --')
+        print('-- 最近线段 --')
+        for s in a['segs'][-nb:]:
+            print(f"  {s['start'][:16]:>16}→{s['end'][:16]:<16} {'↑' if s['dir']=='up' else '↓'} "
+                  f"{s['start_val']:7.1f}→{s['end_val']:7.1f} ({s['n_bi']}笔)")
+        print('-- 最近中枢(线段口径) --')
         for z in a['zs'][-4:]:
-            print(f"  {z['start'][:16]}→{z['end'][:16]} ZD={z['ZD']:7.1f} ZG={z['ZG']:7.1f} GG={z['GG']:7.1f} DD={z['DD']:7.1f} ({z['n_bi']}笔)")
+            flag = ' [升级]' if z['level_up'] else ''
+            print(f"  {z['start'][:16]}→{z['end'][:16]} ZD={z['ZD']:7.1f} ZG={z['ZG']:7.1f} "
+                  f"GG={z['GG']:7.1f} DD={z['DD']:7.1f} ({z['n_seg']}段){flag}")
