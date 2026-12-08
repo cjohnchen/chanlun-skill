@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""缠论多级别结构分析 主入口
+用法:
+  python3 chanlun.py fetch <代码>                    # 拉取日/60/30/5m数据
+  python3 chanlun.py analyze <代码> [--level 30分钟]  # 单级别/全级别结构分析
+  python3 chanlun.py beichi <代码> --seg-a A起点,A终点 --seg-b B起点,B终点 --level 30分钟 --kind bottom
+  python3 chanlun.py qijiantao <代码> --seg A起点,A终点 --kind bottom
+  python3 chanlun.py report <代码>                   # 一键四级别完整报告
+  python3 chanlun.py draw <代码> [--level 30分钟] [--start 日期] [--mark 类型|时间|价|说明] [--beichi 起点|终点|文字]
+                                                    # 画结构图：中枢/笔/买卖点/背驰段/趋势
+代码格式: sz399006 / sh600519 / 600519(自动判断)
+"""
+import sys, os, re, json, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from chan_core import *
+
+CACHE = os.path.expanduser('~/.codebuddy/skills/chanlun/cache')
+os.makedirs(CACHE, exist_ok=True)
+
+SCALES = {'日线': 240, '60分钟': 60, '30分钟': 30, '5分钟': 5}
+
+def normalize_code(code):
+    c = code.strip().lower()
+    if c.startswith(('sh','sz','bj')):
+        return c, c[:2]
+    if c.startswith(('6','9')):
+        return 'sh'+c, 'sh'
+    if c.startswith(('0','3')):
+        return 'sz'+c, 'sz'
+    if c.startswith(('8','4')):
+        return 'bj'+c, 'bj'
+    return 'sh'+c, 'sh'
+
+def fetch(code, scale, datalen=1023):
+    sym, _ = normalize_code(code)
+    url = ('https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20t=/CN_MarketDataService.getKLineData'
+           f'?symbol={sym}&scale={scale}&ma=no&datalen={datalen}')
+    req = urllib.request.Request(url, headers={'User-Agent':'Mozilla/5.0'})
+    raw = urllib.request.urlopen(req, timeout=40).read().decode('utf-8', 'ignore')
+    m = re.search(r'\((\[.*\])\)', raw, re.S)
+    if not m:
+        raise RuntimeError(f'数据解析失败: {raw[:100]}')
+    data = json.loads(m.group(1))
+    key = re.sub(r'[^a-zA-Z0-9]', '_', sym) + '_' + str(scale) + '.json'
+    path = os.path.join(CACHE, key)
+    json.dump(data, open(path, 'w'))
+    return path, data
+
+def load_cached(code, scale):
+    sym, _ = normalize_code(code)
+    key = re.sub(r'[^a-zA-Z0-9]', '_', sym) + '_' + str(scale) + '.json'
+    path = os.path.join(CACHE, key)
+    if not os.path.exists(path):
+        return fetch(code, scale)[1]
+    return json.load(open(path))
+
+def get_analysis(code, level=None, refresh=False):
+    levels = [level] if level else list(SCALES.keys())
+    out = {}
+    for lv in levels:
+        if refresh:
+            data = fetch(code, SCALES[lv])[1]
+        else:
+            data = load_cached(code, SCALES[lv])
+        bars = [{'day':x['day'],'o':float(x['open']),'h':float(x['high']),
+                 'l':float(x['low']),'c':float(x['close']),'vol':float(x.get('volume',0))} for x in data]
+        out[lv] = analyze(bars, lv)
+    return out
+
+def show_structure(a, n_bi=12):
+    print(f"\n{'='*68}")
+    print(f"【{a['name']}】{len(a['bars'])}根 | 笔{len(a['bis'])} 中枢{len(a['zs'])} | {a['trend']}")
+    print('='*68)
+    print(f"最新 {a['bars'][-1]['day']} 收{a['bars'][-1]['c']:.1f} DIF={a['dif'][-1]:.1f} DEA={a['dea'][-1]:.1f} 柱={a['hist'][-1]:.1f}")
+    print('-- 最近笔 --')
+    for b in a['bis'][-n_bi:]:
+        print(f"  {b['start'][:16]:>16}→{b['end'][:16]:<16} {'↑' if b['dir']=='up' else '↓'} {b['start_val']:7.1f}→{b['end_val']:7.1f}")
+    print('-- 最近中枢 --')
+    for z in a['zs'][-4:]:
+        print(f"  {z['start'][:16]}→{z['end'][:16]} ZD={z['ZD']:7.1f} ZG={z['ZG']:7.1f} GG={z['GG']:7.1f} DD={z['DD']:7.1f} ({z['n_bi']}笔)")
+    if a['bp']:
+        print('-- 买卖点 --')
+        for p in a['bp'][-6:]:
+            print(f"  {p['type']} {p['day']} 价{p['val']} {p['note']}")
+
+def cmd_fetch(args):
+    code = args[0]
+    for nm, sc in SCALES.items():
+        p, d = fetch(code, sc)
+        print(f'{nm}: {len(d)}根 {d[0]["day"]} → {d[-1]["day"]}  {p}')
+
+def cmd_analyze(args):
+    code = args[0]
+    level = None
+    if '--level' in args:
+        level = args[args.index('--level')+1]
+    refresh = '--refresh' in args
+    A = get_analysis(code, level, refresh)
+    for lv, a in A.items():
+        show_structure(a)
+
+def cmd_beichi(args):
+    code = args[0]
+    def getopt(k): return args[args.index(k)+1] if k in args else None
+    sa, sb = getopt('--seg-a'), getopt('--seg-b')
+    level = getopt('--level') or '30分钟'
+    kind = getopt('--kind') or 'bottom'
+    A = get_analysis(code, level)
+    a = A[level]
+    segA = tuple(sa.split(',')); segB = tuple(sb.split(','))
+    r = detect_beichi(a['bars'], a['dif'], a['hist'], segA, segB, kind)
+    print(f"\n【{level} {('底' if kind=='bottom' else '顶')}背驰判定】")
+    print(f"成立={r['成立']}  置信度={r['置信度']}")
+    print(f"  三维交叉: {r['三维']}")
+    if r.get('A') and r.get('B'):
+        print(f"  段A: 极值{r['A']['price']:.1f} 面积{r['A']['area']} DIF极值{r['A']['dif_extreme']}")
+        print(f"  段B: 极值{r['B']['price']:.1f} 面积{r['B']['area']} DIF极值{r['B']['dif_extreme']}")
+
+def cmd_qijiantao(args):
+    code = args[0]
+    def getopt(k): return args[args.index(k)+1] if k in args else None
+    seg = tuple(getopt('--seg').split(','))
+    big_lv = getopt('--big') or '30分钟'
+    small_lv = getopt('--small') or '5分钟'
+    kind = getopt('--kind') or 'bottom'
+    A = get_analysis(code)
+    q = qijiantao(A[big_lv], A[small_lv], seg, kind)
+    print(f"\n【区间套 {big_lv}→{small_lv}】")
+    print(q)
+
+def cmd_report(args):
+    code = args[0]
+    A = get_analysis(code)
+    for lv in SCALES:
+        show_structure(A[lv], n_bi=8)
+    print('\n' + '='*68)
+    print('【当前位次汇总】')
+    px = A['日线']['bars'][-1]['c']
+    for lv in SCALES:
+        a = A[lv]
+        if not a['zs']: continue
+        z = a['zs'][-1]
+        pos = '上方' if px > z['ZG'] else ('下方' if px < z['ZD'] else '内部')
+        print(f'  [{lv:<7}] {a["trend"]:<8} 最新中枢[{z["ZD"]:.0f},{z["ZG"]:.0f}] → 当前价{px:.1f}在{pos}')
+
+def cmd_draw(args):
+    """把作图参数透传给 draw_chart.py；不做任何数据/标注的硬编码。"""
+    from draw_chart import main as draw_main
+    sys.argv = [sys.argv[0]] + args
+    draw_main()
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__); return
+    cmd, args = sys.argv[1], sys.argv[2:]
+    {'fetch':cmd_fetch, 'analyze':cmd_analyze, 'beichi':cmd_beichi,
+     'qijiantao':cmd_qijiantao, 'report':cmd_report, 'draw':cmd_draw}.get(cmd, lambda a: print(__doc__))(args)
+
+if __name__ == '__main__':
+    main()
