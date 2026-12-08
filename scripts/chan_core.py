@@ -176,7 +176,12 @@ def _make_seg(bis, s, e, direction):
                 ext_val, ext_day = val, day
     return {'i': s, 'start': bis[s]['start'], 'end': ext_day,
             'start_val': bis[s]['start_val'], 'end_val': round(ext_val, 3),
-            'dir': direction, 'si': s, 'ei': e, 'n_bi': e - s + 1}
+            'dir': direction, 'si': s, 'ei': e, 'n_bi': e - s + 1,
+            # 修法⑤（2026-12-08）：end/end_val 是【段内极值】，不等于【线段走到哪】。
+            # 二者不一致时曾被误读为「线段停在极值那天」，导致错判"之后没有新线段"。
+            # 另补 end_last/end_last_val 记录段末笔真实终点，open_end 标记是否尚未被终结。
+            'end_last': bis[e]['end'], 'end_last_val': bis[e]['end_val'],
+            'open_end': (e >= len(bis) - 1)}
 
 
 def _force_end(bis, start, direction, retrace=0.08):
