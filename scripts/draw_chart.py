@@ -181,9 +181,11 @@ def draw_beichi(ax, segs, bars):
         y1 = bars[i1]['l'] - span * 0.05
         ax.annotate('', xy=(i1, y1), xytext=(i0, y0),
                     arrowprops=dict(arrowstyle='->', color='#666', lw=1.6, ls='--'), zorder=5)
-        # 文字放箭头中点（而非起点上方），避免段起点接近图顶时被挤出绘图区
+        # 文字放箭头中点（而非起点上方），避免段起点接近图顶时被挤出绘图区；
+        # 加白色半透明底框，防止压在中枢黄色矩形上时对比度不足、糊成一团
         ax.text((i0 + i1) / 2, (y0 + y1) / 2 + span * 0.02, label,
-                fontsize=8.5, color='#555', ha='center', zorder=6)
+                fontsize=8.5, color='#444', ha='center', zorder=6,
+                bbox=dict(boxstyle='round,pad=0.2', fc='white', ec='none', alpha=0.75))
 
 
 def setup_axis(ax, bars, title, ylabel, trend=None, legend=True):
@@ -240,7 +242,7 @@ def main():
     i0, bars = slice_bars(B, a.start, a.bars)
     fig = plt.figure(figsize=(17, 12), facecolor='#faf9f6')
     if a.bg_level:
-        gs = fig.add_gridspec(2, 1, height_ratios=[3.2, 1.3], hspace=0.12)
+        gs = fig.add_gridspec(2, 1, height_ratios=[3.2, 1.3], hspace=0.22)
         ax = fig.add_subplot(gs[0])
     else:
         ax = fig.add_subplot(111)
