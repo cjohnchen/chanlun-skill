@@ -464,15 +464,26 @@ def buy_points(zs, segs, bis, bars, dif, hist):
                         'note': f"自动背驰 {r['置信度']} 主{r['主维度命中']}/3 辅{int(r['综合分']-r['主维度命中']>0)}",
                         'conf': r['置信度'], 'si': k})
             one_buy_idx[k] = (ptype, val)
-            # 二类：一类后第一次回抽（反向笔）不破一类极点
-            rev = 'up' if kind == 'bottom' else 'down'
-            back = next((x for x in bis if x['si'] >= s['ei'] and x['dir'] == rev), None)
+            # 二类：一类后【第一个反向线段】的终点不破一类极点。
+            # 一买→先反弹(向上段)→再回抽(向下段)，二买=回抽段的低点，不是反弹高点。
+            # 用线段而非笔：笔级回抽太密，会把一买后的第一次小反弹误当二买。
+            rev = 'down' if kind == 'bottom' else 'up'
+            back = next((x for x in segs[k+1:] if x['dir'] == rev), None)
             if back:
                 good = (back['end_val'] > val) if kind == 'bottom' else (back['end_val'] < val)
-                pts.append({'type': ('二买' if good else '二买失败'), 'day': back['end'],
+                # 二类名称必须跟一类方向一致：一买→二买，一卖→二卖。
+                # 原来无论一买一卖都写"二买"，把卖点标成买点，方向反了。
+                if kind == 'bottom':
+                    b2type = '二买' if good else '二买失败'
+                    note2 = '一买后首次回抽线段不破前低' if good else '回抽线段破前低，二类不成立'
+                else:
+                    b2type = '二卖' if good else '二卖失败'
+                    note2 = '一卖后首次回抽线段不破前高' if good else '回抽线段破前高，二类不成立'
+                pts.append({'type': b2type, 'day': back['end'],
                             'val': round(back['end_val'], 1),
-                            'note': '一买后首次回抽不破前低' if good else '回抽破前低，二类不成立',
-                            'si': k})
+                            'note': note2,
+                            'si': back.get('si'),   # 二类自身所在线段
+                            'src_si': k})           # 来源一类点所在线段
     # ---------- 三类（基于线段中枢） ----------
     for z in zs:
         after = [s for s in segs if s['si'] > z['ei']]
@@ -496,19 +507,18 @@ def buy_points(zs, segs, bis, bars, dif, hist):
                 elif back:
                     pts.append({'type': '三卖失败', 'day': back['end'], 'val': round(back['end_val'], 1),
                                 'zd': z['ZD'], 'note': '回抽升破ZD,三卖不成立'})
-    # 同一(日期,价位)被不同中枢分别判"成立/失败"时，保留成立、丢弃矛盾失败标注。
+    # 同一(日期,价位)只能留一条标注：按优先级保留最可信者。
+    # 原来只处理"成立 vs 失败/待确认"，漏掉"失败 vs 失败""待确认 vs 失败"，
+    # 导致同一价位同时挂"三买失败+二买失败""三买待确认+三卖失败"等矛盾标注。
     priority = {'一买':0,'一卖':0,'二买':1,'二卖':1,'三买':2,'三卖':2,
-                '三买待确认':3,'三卖待确认':3,'三买失败':5,'三卖失败':5,'二买失败':6}
+                '三买待确认':3,'三卖待确认':3,'三买失败':5,'三卖失败':5,
+                '二买失败':6,'二卖失败':6}
     pts.sort(key=lambda p: (p['day'][:16], round(p['val'],1), priority.get(p['type'], 9)))
     dedup = []
     for p in pts:
         key = (p['day'][:16], round(p['val'], 1))
-        # 同价位已有成立标注则跳过后续失败/待确认标注
-        if any(q['day'][:16]==key[0] and round(q['val'],1)==key[1] and priority.get(q['type'],9) < priority.get(p['type'],9)
-               and priority.get(q['type'],9) <= 2 for q in dedup):
-            continue
-        # 同价位完全同类型只留一条
-        if any(q['day'][:16]==key[0] and round(q['val'],1)==key[1] and q['type']==p['type'] for q in dedup):
+        # 同价位已有任意标注：因按优先级排序，留下的就是最高优先级的那条，跳过其余
+        if any(q['day'][:16]==key[0] and round(q['val'],1)==key[1] for q in dedup):
             continue
         dedup.append(p)
     return dedup
