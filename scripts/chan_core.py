@@ -282,14 +282,19 @@ def _seg_stat(bars, dif, hist, seg, kind):
         return None
     prices = [bars[k]['l'] if kind == 'bottom' else bars[k]['h'] for k in range(i, j+1)]
     d = dif[i:j+1]; h = hist[i:j+1]
-    price = min(prices) if kind == 'bottom' else max(prices)
+    # 极值 + 极值所在的真实K线时间（买卖点箭头须落在这根K线上，不能用线段终点）
+    pk = min(range(len(prices)), key=lambda t: prices[t]) if kind == 'bottom' else \
+         max(range(len(prices)), key=lambda t: prices[t])
+    price = prices[pk]
+    price_day = bars[i + pk]['day']
     start_px, end_px = bars[i]['c'], bars[j]['c']
     amplitude = abs(end_px - start_px) / start_px if start_px else 0.0
     duration = j - i + 1
     slope = amplitude / duration
     area = sum(-x for x in h if x < 0) if kind == 'bottom' else sum(x for x in h if x > 0)
     extreme = min(d) if kind == 'bottom' else max(d)
-    return {'price': round(price, 3), 'amplitude': round(amplitude, 5),
+    return {'price': round(price, 3), 'price_day': price_day,
+            'amplitude': round(amplitude, 5),
             'duration': duration, 'slope': round(slope, 6),
             'area': round(area, 2), 'dif_extreme': round(extreme, 3), 'i': i, 'j': j}
 
@@ -363,7 +368,9 @@ def buy_points(zs, segs, bis, bars, dif, hist):
         if r['成立']:
             ptype = '一买' if kind == 'bottom' else '一卖'
             val = (r['B']['price'] if r['B'] else s['end_val'])
-            pts.append({'type': ptype, 'day': s['end'], 'val': round(val, 1),
+            # 一类买卖点必须定位到极值所在的真实K线，而非线段终点（否则箭头落错位）
+            pday = (r['B']['price_day'] if r['B'] and r['B'].get('price_day') else s['end'])
+            pts.append({'type': ptype, 'day': pday, 'val': round(val, 1),
                         'note': f"自动背驰 {r['置信度']} 主{r['主维度命中']}/3 辅{int(r['综合分']-r['主维度命中']>0)}",
                         'conf': r['置信度'], 'si': k})
             one_buy_idx[k] = (ptype, val)
