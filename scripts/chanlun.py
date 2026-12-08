@@ -69,19 +69,24 @@ def get_analysis(code, level=None, refresh=False):
     return out
 
 def show_structure(a, n_bi=12):
+    up = sum(1 for z in a['zs'] if z.get('level_up'))
     print(f"\n{'='*68}")
-    print(f"【{a['name']}】{len(a['bars'])}根 | 笔{len(a['bis'])} 中枢{len(a['zs'])} | {a['trend']}")
+    print(f"【{a['name']}】{len(a['bars'])}根 | 笔{len(a['bis'])} 线段{len(a['segs'])} "
+          f"中枢{len(a['zs'])}(线段口径){f' 升级{up}' if up else ''} | {a['trend']}")
     print('='*68)
     print(f"最新 {a['bars'][-1]['day']} 收{a['bars'][-1]['c']:.1f} DIF={a['dif'][-1]:.1f} DEA={a['dea'][-1]:.1f} 柱={a['hist'][-1]:.1f}")
-    print('-- 最近笔 --')
-    for b in a['bis'][-n_bi:]:
-        print(f"  {b['start'][:16]:>16}→{b['end'][:16]:<16} {'↑' if b['dir']=='up' else '↓'} {b['start_val']:7.1f}→{b['end_val']:7.1f}")
-    print('-- 最近中枢 --')
+    print('-- 最近线段 --')
+    for s in a['segs'][-n_bi:]:
+        print(f"  {s['start'][:16]:>16}→{s['end'][:16]:<16} {'↑' if s['dir']=='up' else '↓'} "
+              f"{s['start_val']:7.1f}→{s['end_val']:7.1f} ({s['n_bi']}笔)")
+    print('-- 最近中枢(线段口径) --')
     for z in a['zs'][-4:]:
-        print(f"  {z['start'][:16]}→{z['end'][:16]} ZD={z['ZD']:7.1f} ZG={z['ZG']:7.1f} GG={z['GG']:7.1f} DD={z['DD']:7.1f} ({z['n_bi']}笔)")
+        flag = ' [≥9段升级]' if z.get('level_up') else ''
+        print(f"  {z['start'][:16]}→{z['end'][:16]} ZD={z['ZD']:7.1f} ZG={z['ZG']:7.1f} "
+              f"GG={z['GG']:7.1f} DD={z['DD']:7.1f} ({z['n_seg']}段){flag}")
     if a['bp']:
-        print('-- 买卖点 --')
-        for p in a['bp'][-6:]:
+        print('-- 买卖点(自动一/二/三类) --')
+        for p in a['bp'][-8:]:
             print(f"  {p['type']} {p['day']} 价{p['val']} {p['note']}")
 
 def cmd_fetch(args):
@@ -111,11 +116,14 @@ def cmd_beichi(args):
     segA = tuple(sa.split(',')); segB = tuple(sb.split(','))
     r = detect_beichi(a['bars'], a['dif'], a['hist'], segA, segB, kind)
     print(f"\n【{level} {('底' if kind=='bottom' else '顶')}背驰判定】")
-    print(f"成立={r['成立']}  置信度={r['置信度']}")
-    print(f"  三维交叉: {r['三维']}")
+    print(f"成立={r['成立']}  置信度={r['置信度']}  主维度{r.get('主维度命中')}/3 综合分{r.get('综合分')}")
+    print(f"  主维度(走势力度): {r['主维度']}")
+    print(f"  辅助项(MACD降权): {r['辅助项']}")
     if r.get('A') and r.get('B'):
-        print(f"  段A: 极值{r['A']['price']:.1f} 面积{r['A']['area']} DIF极值{r['A']['dif_extreme']}")
-        print(f"  段B: 极值{r['B']['price']:.1f} 面积{r['B']['area']} DIF极值{r['B']['dif_extreme']}")
+        for tag, s in [('段A', r['A']), ('段B', r['B'])]:
+            print(f"  {tag}: 极值{s['price']:.1f} 幅度{s['amplitude']*100:.1f}% "
+                  f"时长{s['duration']}根 斜率{s['slope']:.5f} "
+                  f"MACD面积{s['area']}(辅) DIF极值{s['dif_extreme']:.1f}")
 
 def cmd_qijiantao(args):
     code = args[0]
