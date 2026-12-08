@@ -1,5 +1,14 @@
 # -*- coding: utf-8 -*-
-"""缠论核心算法库 V2.0（严格化：补线段层 / 三线段中枢 / 一类二类买卖点 / 走势力度背驰）
+"""缠论核心算法库 V2.1（V2.0 + 用户实跑反馈三修：线段硬兜底 / 终点对齐极值 / 走势类型锚定最新中枢）
+
+V2.1 三修（2026-12-08，用户反馈 V2.0 实跑三处问题）：
+  1. _make_seg：段 end 日期取极值所在真实笔端点，与 end_val 同源（此前不同源）。
+  2. _force_end：线段终结硬性兜底——反向回撤≥8% 或创反向新极值即强制终结，
+     解决 60分一条线段拖 32 笔、价格跌 25% 未终结、中枢被吞成横跨一年的问题。
+  3. nearest_active_zs / trend_type(zs, price)：锚定最新中枢判位次，
+     现价离中枢超容差即判"中阴/待定"，不再机械贴"上涨趋势"、不翻历史老中枢。
+
+V2.0 四处实质修正（对应用户 2026-12-08 的"该修的都要修"）：
 
 相对 V1.0 的四处实质修正（对应用户 2026-12-08 的"该修的都要修"）：
   1. 线段层：实现特征序列（标准特征序列的包含处理 + 顶底分型 + 有/无缺口两种情况），
@@ -154,15 +163,52 @@ def _confirm_after_gap(bis, bi_idx, direction):
     return any(_feature_fx(std, reverse, t) for t in range(1, len(std)-1))
 
 def _make_seg(bis, s, e, direction):
-    """由 bis[s..e] 合成一条线段；起止价取方向极值，端点取首笔起/末笔终。"""
-    seg_bis = bis[s:e+1]
-    if direction == 'up':
-        val_end = max(max(b['start_val'], b['end_val']) for b in seg_bis)
-    else:
-        val_end = min(min(b['start_val'], b['end_val']) for b in seg_bis)
-    return {'i': s, 'start': bis[s]['start'], 'end': bis[e]['end'],
-            'start_val': bis[s]['start_val'], 'end_val': round(val_end, 3),
+    """由 bis[s..e] 合成一条线段。
+    修法①（2026-12-08）：end_val 取方向极值，end 日期取该极值所在的真实笔端点，
+    二者必须同源——此前 end 用末笔终点、end_val 用段内极值，箭头与数字对不上。
+    """
+    ext_val, ext_day = None, None
+    for k in range(s, e+1):
+        b = bis[k]
+        for val, day in ((b['start_val'], b['start']), (b['end_val'], b['end'])):
+            if ext_val is None or (direction == 'up' and val > ext_val) or \
+               (direction == 'down' and val < ext_val):
+                ext_val, ext_day = val, day
+    return {'i': s, 'start': bis[s]['start'], 'end': ext_day,
+            'start_val': bis[s]['start_val'], 'end_val': round(ext_val, 3),
             'dir': direction, 'si': s, 'ei': e, 'n_bi': e - s + 1}
+
+
+def _force_end(bis, start, direction, retrace=0.08):
+    """修法②（2026-12-08）硬性兜底：防止一条线段无限延伸（曾出现 32 笔拖一线段、
+    价格反向跌 25% 而线段未终结）。满足其一即在「段内极值所在笔」强制终结：
+      1) 反向笔相对段内极值回撤 >= retrace（默认 8%）；
+      2) 反向笔创出比线段起点更极端的新极值（up 段跌破起点 / down 段升破起点）。
+    返回应终结的笔索引（>= start+2），无则 None。
+    """
+    if start + 2 >= len(bis):
+        return None
+    base = bis[start]['start_val']
+    ext_val, ext_k = base, start
+    for k in range(start, len(bis)):
+        b = bis[k]
+        for val in (b['start_val'], b['end_val']):
+            if direction == 'up' and val > ext_val:
+                ext_val, ext_k = val, k
+            elif direction == 'down' and val < ext_val:
+                ext_val, ext_k = val, k
+        if b['dir'] == direction:          # 同向笔只更新极值
+            continue
+        rev = min(b['start_val'], b['end_val']) if direction == 'up' else \
+              max(b['start_val'], b['end_val'])
+        if ext_val > 0:
+            pullback = (ext_val - rev) / ext_val if direction == 'up' else (rev - ext_val) / ext_val
+        else:
+            pullback = 0.0
+        new_extreme = (rev < base) if direction == 'up' else (rev > base)
+        if (pullback >= retrace or new_extreme) and ext_k >= start + 2:
+            return ext_k
+    return None
 
 def build_segments(bis):
     """特征序列线段划分：分型→笔→线段。返回线段列表（方向交替）。"""
@@ -187,6 +233,11 @@ def build_segments(bis):
                 continue
             if not _feature_gap(a, b, direction) or _confirm_after_gap(bis, b['bi'], direction):
                 end_bi = cand; break
+        # 修法②：硬性兜底——特征序列无分型/分型被缺口卡住时，若反向回撤或新极值
+        # 已实质破坏线段，取兜底终点（与分型终点取较早者），杜绝无限延伸。
+        force = _force_end(bis, start, direction)
+        if force is not None and (end_bi is None or force < end_bi):
+            end_bi = force
         if end_bi is None or end_bi <= start:
             segs.append(_make_seg(bis, start, n-1, direction)); break
         segs.append(_make_seg(bis, start, end_bi, direction))
@@ -243,17 +294,56 @@ def zhongshu_relations(zs):
             rel.append('延伸')
     return rel
 
-def trend_type(zs):
-    """走势类型：≥2中枢按同向新生判趋势，其余盘整/扩张。"""
+def nearest_active_zs(zs, price, reach=0.10):
+    """修法③：锚定「最新中枢」判断当前位次，避免贴错位次标签。
+    缠论讲"当下"——当前位次只应由最近 growing 的中枢决定，不能翻历史旧中枢
+    （如 2022 年的 [256,295.7]）来给 2026 年的价贴标签。
+    判定：现价到最新中枢边缘的距离 <= max(中枢宽度, 现价*reach) 才算有效锚点；
+    reach 默认 10%（离现价超过一成即视为远端、失去操作意义）。
+    返回 (最新中枢, 位置描述)，位置带"(远端)"表示现价已远离、应判中阴/待定。
+    """
+    if not zs:
+        return None, '无中枢'
+    z = zs[-1]                              # 永远锚定最新中枢
+    if z['ZD'] <= price <= z['ZG']:
+        return z, '中枢内'
+    if price < z['ZD']:
+        dist, pos = z['ZD'] - price, '中枢下方'
+    else:
+        dist, pos = price - z['ZG'], '中枢上方'
+    tol = max(z['ZG'] - z['ZD'], price * reach)
+    return z, (pos if dist <= tol else pos + '(远端)')
+
+def trend_type(zs, price=None, reach=0.10):
+    """修法③：走势类型结合「距现价最近的有效中枢」，不再机械看最后两个中枢新生。
+    - 无有效中枢（现价离所有中枢过远）→ 中阴/待定。
+    - 有有效中枢：以有效中枢为锚，结合其之前中枢判定趋势方向，
+      并附现价相对该中枢的位置（价在中枢下方即使中枢上移也判回调/中枢下沿）。
+    """
     if not zs:
         return '无中枢'
-    if len(zs) < 2:
-        return '盘整(单中枢)'
-    z1, z2 = zs[-2], zs[-1]
-    if z2['ZD'] > z1['ZG']:
-        return '上涨趋势'
-    if z2['ZG'] < z1['ZD']:
-        return '下跌趋势'
+    if price is None:                     # 兼容旧调用：无价格则退回原逻辑
+        if len(zs) < 2:
+            return '盘整(单中枢)'
+        z1, z2 = zs[-2], zs[-1]
+        if z2['ZD'] > z1['ZG']:
+            return '上涨趋势'
+        if z2['ZG'] < z1['ZD']:
+            return '下跌趋势'
+        return '盘整/中枢扩张'
+    z, pos = nearest_active_zs(zs, price, reach)
+    if z is None:
+        return '中阴/待定(价远离中枢)'
+    if pos.startswith('中枢下方') or pos.startswith('中枢上方'):
+        return f'中阴/待定(价在{pos})'
+    # 现价在中枢内：以该中枢与其前一中枢的关系定趋势
+    idx = next((i for i, x in enumerate(zs) if x is z), len(zs)-1)
+    if idx >= 1:
+        p = zs[idx-1]
+        if z['ZD'] > p['ZG']:
+            return '上涨趋势(价回中枢)'
+        if z['ZG'] < p['ZD']:
+            return '下跌趋势(价回中枢)'
     return '盘整/中枢扩张'
 
 # ---------------- 6. MACD（辅助） ----------------
@@ -458,10 +548,13 @@ def analyze(bars, name=''):
     zs_bi = _build_zs_from(bis, label='bi')  # 旧口径参考：三笔中枢
     cl = [b['c'] for b in bars]
     dif, dea, hist = macd(cl)
+    price = cl[-1] if cl else 0.0
+    active_zs, active_pos = nearest_active_zs(zs, price)
     return {'name': name, 'bars': bars, 'm': m, 'fx': fx,
             'bis': bis, 'segs': segs, 'zs': zs, 'zs_bi': zs_bi,
             'zs_rel': zhongshu_relations(zs),
-            'dif': dif, 'dea': dea, 'hist': hist, 'trend': trend_type(zs),
+            'active_zs': active_zs, 'active_pos': active_pos, 'price': price,
+            'dif': dif, 'dea': dea, 'hist': hist, 'trend': trend_type(zs, price),
             'bp': buy_points(zs, segs, bis, bars, dif, hist)}
 
 if __name__ == '__main__':
