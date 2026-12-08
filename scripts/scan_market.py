@@ -6,40 +6,70 @@
 阶段4 实时价→涨幅0-5%+5分价位置
 全部用最新实时数据，不读旧缓存。"""
 import urllib.request, json, re, sys, time
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 sys.path.insert(0, '/root/.codebuddy/skills/chanlun/scripts')
 import chan_core as C
 
-TODAY = '2026-12-08'
+# 动态取当天日期；可用环境变量 SCAN_TODAY 覆盖以便复盘/测试。
+import os as _os
+TODAY = _os.environ.get('SCAN_TODAY') or datetime.now().strftime('%Y-%m-%d')
 HDR = {'User-Agent': 'Mozilla/5.0'}
 
 def get(url, timeout=20):
     return urllib.request.urlopen(urllib.request.Request(url, headers=HDR), timeout=timeout).read()
 
 def market_list():
-    """新浪全A列表(稳定)，筛主板60/00 + 创业板30，剔除科创/北交/ST/新股。"""
-    import time as _t
+    """新浪全A列表，筛主板60/00+创业板30，剔除科创/北交/ST/新股。
+
+    新浪接口会随机返回空页（同一页重试又能拿到），原实现一遇空页就 break，
+    导致候选从 4400+ 骤降到几百。修复：空页就地重试最多4次；连续3页确实
+    为空才判定到末尾；跑两轮取并集补全随机漏页；最后做完整性校验。"""
     hdr = {'User-Agent':'Mozilla/5.0','Referer':'https://finance.sina.com.cn'}
-    out = {}
-    for pn in range(1, 75):
+    def fetch_page(pn):
         u = (f'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
              f'Market_Center.getHQNodeData?page={pn}&num=80&sort=symbol&asc=1'
              f'&node=hs_a&symbol=&_s_r_a=page')
-        try:
-            raw = urllib.request.urlopen(urllib.request.Request(u, headers=hdr), timeout=20).read().decode('gbk','ignore')
-            d = json.loads(raw) if raw.strip().startswith('[') else []
-            if not d: break
+        raw = urllib.request.urlopen(urllib.request.Request(u, headers=hdr), timeout=20).read().decode('gbk','ignore')
+        return json.loads(raw) if raw.strip().startswith('[') else []
+
+    def one_round():
+        got = {}
+        empty_streak = 0
+        # 全A约5600只/80≈70页；留到80页确保覆盖末尾
+        for pn in range(1, 81):
+            d = []
+            for attempt in range(4):          # 空页重试最多4次
+                try:
+                    d = fetch_page(pn)
+                    if d: break
+                except Exception:
+                    d = []
+                time.sleep(0.12)
+            if not d:
+                empty_streak += 1
+                if empty_streak >= 3:         # 连续3页确实为空→到末尾
+                    break
+                continue
+            empty_streak = 0
             for x in d:
-                sym = x['symbol']  # sh600000 / sz000001 / bj920000
-                code = sym[2:]
-                name = x['name']
+                sym = x['symbol']; code = sym[2:]; name = x['name']
                 if not code.startswith(('60','00','30')): continue
                 if code.startswith(('688','689')): continue
                 if 'ST' in name.upper() or name.startswith('N') or name.startswith('*'): continue
-                out[sym] = {'name': name, 'code': code}
-            _t.sleep(0.03)
-        except Exception as e:
-            print('列表页',pn,'ERR',str(e)[:50], flush=True)
+                got[sym] = {'name': name, 'code': code}
+            time.sleep(0.03)
+        return got
+
+    out = one_round()
+    # 完整性校验：正常主板+创业板约4424只，明显偏少说明仍有漏页→再跑一轮并集补全
+    if len(out) < 4300:
+        out2 = one_round()
+        merged = dict(out); merged.update(out2)
+        out = merged
+    print('   列表抓取完成:', len(out), '只(主板+创业板)', flush=True)
+    if len(out) < 4300:
+        print('   ⚠ 数量偏少(正常约4424)，可能仍有接口抖动，请留意', flush=True)
     return out
 
 def fetch_bars(sym, scale, n=1023):
