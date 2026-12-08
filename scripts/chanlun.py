@@ -68,11 +68,30 @@ def get_analysis(code, level=None, refresh=False):
         out[lv] = analyze(bars, lv)
     return out
 
-def show_structure(a, n_bi=12):
+def trend_30m(A):
+    """呈现层口径：趋势只按30分钟级别定，且只归 涨/跌/盘 三分类。
+    判据：30分钟现价相对其有效中枢（无有效中枢则用最新中枢）——
+      价 > ZG → 涨；价 < ZD → 跌；价在区间内 → 盘。
+    不修改 core.analyze 的 trend 字段，仅在输出层统一口径。"""
+    a = A.get('30分钟')
+    if a is None:
+        return '盘'
+    z = a.get('active_zs') or (a['zs'][-1] if a.get('zs') else None)
+    if z is None:
+        return '盘'
+    px = a['price']
+    if px > z['ZG']:
+        return '涨'
+    if px < z['ZD']:
+        return '跌'
+    return '盘'
+
+def show_structure(a, n_bi=12, trend_label=None):
     up = sum(1 for z in a['zs'] if z.get('level_up'))
+    t = trend_label if trend_label is not None else a['trend']
     print(f"\n{'='*68}")
     print(f"【{a['name']}】{len(a['bars'])}根 | 笔{len(a['bis'])} 线段{len(a['segs'])} "
-          f"中枢{len(a['zs'])}(线段口径){f' 升级{up}' if up else ''} | {a['trend']}")
+          f"中枢{len(a['zs'])}(线段口径){f' 升级{up}' if up else ''} | {t}")
     print('='*68)
     print(f"最新 {a['bars'][-1]['day']} 收{a['bars'][-1]['c']:.1f} DIF={a['dif'][-1]:.1f} DEA={a['dea'][-1]:.1f} 柱={a['hist'][-1]:.1f}")
     print('-- 最近线段 --')
@@ -102,8 +121,10 @@ def cmd_analyze(args):
         level = args[args.index('--level')+1]
     refresh = '--refresh' in args
     A = get_analysis(code, level, refresh)
+    A_all = A if '30分钟' in A else get_analysis(code, '30分钟', refresh)
+    t30 = trend_30m(A_all)
     for lv, a in A.items():
-        show_structure(a)
+        show_structure(a, trend_label=f'趋势(30分定):{t30}')
 
 def cmd_beichi(args):
     code = args[0]
@@ -140,17 +161,18 @@ def cmd_qijiantao(args):
 def cmd_report(args):
     code = args[0]
     A = get_analysis(code)
+    t30 = trend_30m(A)
     for lv in SCALES:
-        show_structure(A[lv], n_bi=8)
+        show_structure(A[lv], n_bi=8, trend_label=f'趋势(30分定):{t30}')
     print('\n' + '='*68)
-    print('【当前位次汇总】')
+    print(f'【当前位次汇总】 趋势(按30分钟定): {t30}  ← 涨/跌/盘 三分类')
     px = A['日线']['bars'][-1]['c']
     for lv in SCALES:
         a = A[lv]
         if not a['zs']: continue
         z = a['zs'][-1]
         pos = '上方' if px > z['ZG'] else ('下方' if px < z['ZD'] else '内部')
-        print(f'  [{lv:<7}] {a["trend"]:<8} 最新中枢[{z["ZD"]:.0f},{z["ZG"]:.0f}] → 当前价{px:.1f}在{pos}')
+        print(f'  [{lv:<7}] 最新中枢[{z["ZD"]:.0f},{z["ZG"]:.0f}] → 当前价{px:.1f}在{pos}')
 
 def cmd_draw(args):
     """把作图参数透传给 draw_chart.py；不做任何数据/标注的硬编码。"""
