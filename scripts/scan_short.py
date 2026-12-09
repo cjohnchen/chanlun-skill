@@ -15,6 +15,11 @@ def load(code, scale):
     return [{'day':x['day'],'o':float(x['open']),'h':float(x['high']),'l':float(x['low']),'c':float(x['close'])} for x in d]
 
 TODAY='2026-12-08'
+# V2.4 三道闸（与 scan_market.py 同口径）
+import os as _os
+MAX_B2_TDAYS=int(_os.environ.get('MAX_B2_TDAYS') or 5)
+B2_GAP_LO, B2_GAP_HI = -3.0, 8.0
+MIN_AMP=float(_os.environ.get('MIN_AMP') or 2.0)
 out=[]
 for code in pool:
     try:
@@ -25,9 +30,31 @@ for code in pool:
         # 新增强条件：30分钟级别已有二买，且二买来自一买（src_si 指向一买）、时间不晚于今天
         a30=A['30分钟']
         one_buy_si={p.get('si') for p in a30['bp'] if p['type']=='一买'}
-        has_2buy=any(p['type']=='二买' and p.get('src_si') in one_buy_si and p['day'][:10]<=TODAY
-                     for p in a30['bp'])
-        if not has_2buy: continue
+        b2c=[p for p in a30['bp'] if p['type']=='二买' and p.get('src_si') in one_buy_si and p['day'][:10]<=TODAY]
+        if not b2c: continue
+        b2=max(b2c,key=lambda p:p['day'])
+        # ── V2.4 闸D 二买时效 ≤5 交易日 ──
+        days=sorted({b['day'][:10] for b in load(code,30)})
+        b2d=b2['day'][:10]
+        if b2d not in days: continue
+        age=len(days)-days.index(b2d)-1
+        if age>MAX_B2_TDAYS: continue
+        # ── V2.4 闸E 现价距二买位 [-3%, +8%] ──
+        gap=(px-b2['val'])/b2['val']*100
+        if gap<B2_GAP_LO or gap>B2_GAP_HI: continue
+        # ── V2.4 闸F 近20日日均振幅 ≥2% ──
+        d30=load(code,30); dm={}
+        for b in d30:
+            k=b['day'][:10]
+            if k not in dm: dm[k]={'h':b['h'],'l':b['l'],'c':b['c']}
+            else:
+                dm[k]['h']=max(dm[k]['h'],b['h']); dm[k]['l']=min(dm[k]['l'],b['l']); dm[k]['c']=b['c']
+        ks=sorted(dm); amps=[]
+        for i in range(max(1,len(ks)-20),len(ks)):
+            pc=dm[ks[i-1]]['c']
+            if pc>0: amps.append((dm[ks[i]]['h']-dm[ks[i]]['l'])/pc*100)
+        amp=sum(amps)/len(amps) if amps else None
+        if amp is not None and amp<MIN_AMP: continue
         a5=A['5分钟']
         # 今日一买，置信高/中高优先
         bp=[p for p in a5['bp'] if p['type']=='一买' and p['day'][:10]==TODAY]
